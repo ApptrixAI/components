@@ -29,3 +29,13 @@ TODO
 
 ![](img/webview.png)
 
+## Subscriptions
+
+App Store (iOS, macOS) and Google Play (Android) subscriptions, with a
+management dialog that lists products, takes purchases and restores them.
+
+[Read more](payment/subscription/README.md)
+
+![](img/subscription.png)
+
+
