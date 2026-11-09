@@ -124,7 +124,7 @@ func findButtons(t *testing.T, o fyne.CanvasObject) []*widget.Button {
 func TestManagerListsProducts(t *testing.T) {
 	test.NewTempApp(t)
 	store := newFakeStore()
-	m := newManager(store)
+	m := newManager(store, nil, nil)
 	w := test.NewTempWindow(t, m)
 	w.Resize(fyne.NewSize(400, 400))
 	m.load()
@@ -156,7 +156,7 @@ func TestManagerListsProducts(t *testing.T) {
 func TestManagerPurchase(t *testing.T) {
 	test.NewTempApp(t)
 	store := newFakeStore()
-	m := newManager(store)
+	m := newManager(store, nil, nil)
 	test.NewTempWindow(t, m)
 	m.load()
 	settle()
@@ -183,7 +183,7 @@ func TestManagerPurchaseCancelled(t *testing.T) {
 	test.NewTempApp(t)
 	store := newFakeStore()
 	store.purchase = ErrCancelled
-	m := newManager(store)
+	m := newManager(store, nil, nil)
 	test.NewTempWindow(t, m)
 	m.load()
 	settle()
@@ -203,7 +203,7 @@ func TestManagerPurchaseFailed(t *testing.T) {
 	test.NewTempApp(t)
 	store := newFakeStore()
 	store.purchase = errors.New("card declined")
-	m := newManager(store)
+	m := newManager(store, nil, nil)
 	test.NewTempWindow(t, m)
 	m.load()
 	settle()
@@ -223,7 +223,7 @@ func TestManagerPending(t *testing.T) {
 	test.NewTempApp(t)
 	store := newFakeStore()
 	store.purchase = ErrPending
-	m := newManager(store)
+	m := newManager(store, nil, nil)
 	test.NewTempWindow(t, m)
 	m.load()
 	settle()
@@ -239,7 +239,7 @@ func TestManagerPending(t *testing.T) {
 func TestManagerRestore(t *testing.T) {
 	test.NewTempApp(t)
 	store := newFakeStore()
-	m := newManager(store)
+	m := newManager(store, nil, nil)
 	test.NewTempWindow(t, m)
 	m.load()
 	settle()
@@ -264,7 +264,7 @@ func TestManagerRestore(t *testing.T) {
 func TestManagerOnChanged(t *testing.T) {
 	test.NewTempApp(t)
 	store := newFakeStore()
-	m := newManager(store)
+	m := newManager(store, nil, nil)
 	test.NewTempWindow(t, m)
 	m.load()
 	settle()
@@ -296,7 +296,7 @@ func TestManagerListError(t *testing.T) {
 	test.NewTempApp(t)
 	store := newFakeStore()
 	store.listErr = errors.New("offline")
-	m := newManager(store)
+	m := newManager(store, nil, nil)
 	test.NewTempWindow(t, m)
 	m.load()
 	settle()
@@ -313,7 +313,7 @@ func TestManagerEmpty(t *testing.T) {
 	test.NewTempApp(t)
 	store := newFakeStore()
 	store.products = nil
-	m := newManager(store)
+	m := newManager(store, nil, nil)
 	test.NewTempWindow(t, m)
 	m.load()
 	settle()
@@ -330,7 +330,7 @@ func TestNewDialog(t *testing.T) {
 	test.NewTempApp(t)
 	store := newFakeStore()
 	w := test.NewTempWindow(t, widget.NewLabel("app"))
-	d := NewDialog(store, w)
+	d := NewDialog(store, nil, nil, w)
 	d.Show()
 	settle()
 
@@ -363,3 +363,42 @@ func TestPriceText(t *testing.T) {
 		}
 	}
 }
+
+func TestManagerLegalLinks(t *testing.T) {
+	test.NewTempApp(t)
+	store := newFakeStore()
+
+	plain := newManager(store, nil, nil)
+	if n := len(plain.links.Objects); n != 1 {
+		t.Fatalf("without links the foot should hold only the manage link, got %d", n)
+	}
+
+	terms, _ := url.Parse("https://example.com/terms")
+	privacy, _ := url.Parse("https://example.com/privacy")
+	m := newManager(store, terms, privacy)
+	test.NewTempWindow(t, m)
+	if n := len(m.links.Objects); n != 3 {
+		t.Fatalf("expected manage, terms and privacy links, got %d", n)
+	}
+	if m.terms.URL.String() != terms.String() || m.privacy.URL.String() != privacy.String() {
+		t.Errorf("links = %v, %v", m.terms.URL, m.privacy.URL)
+	}
+	// The row has to fit a dialog on a phone held upright.
+	if w := m.links.MinSize().Width; w > 340 {
+		t.Errorf("link row is %v wide, too wide for a phone", w)
+	}
+}
+
+func TestManagerNoLinks(t *testing.T) {
+	test.NewTempApp(t)
+	store := newFakeStore()
+	m := newManager(&noManageStore{store}, nil, nil)
+	if m.links.Visible() {
+		t.Error("the link row should hide when there is nothing to link")
+	}
+}
+
+// noManageStore is a store with no management page.
+type noManageStore struct{ *fakeStore }
+
+func (noManageStore) ManageURL() *url.URL { return nil }

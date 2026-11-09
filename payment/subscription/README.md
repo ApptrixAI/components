@@ -25,8 +25,16 @@ defer store.Close()
 Show the management dialog:
 
 ```go
-subscription.ShowDialog(store, win)
+subscription.ShowDialog(store, termsURL, privacyURL, win)
 ```
+
+The two links are the terms of use (EULA) the subscriptions are sold under and
+your privacy policy. Apple requires working links to both wherever an app
+offers a subscription (App Review guideline 3.1.2) and rejects a build without
+them, so they are shown at the foot of the dialog beside the store's management
+link. Pass nil for either to leave it out. The same links also have to be in
+the App Store listing: the privacy policy in its URL field, and the standard
+EULA's link pasted into the description.
 
 Or query the store yourself, from a goroutine since the calls block while the
 store answers:

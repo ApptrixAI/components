@@ -3,6 +3,7 @@ package subscription
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -14,14 +15,21 @@ import (
 
 // ShowDialog opens a dialog listing the store's subscriptions, where the user
 // can subscribe to one, see which are active and restore earlier purchases.
-func ShowDialog(store Store, win fyne.Window) {
-	NewDialog(store, win).Show()
+//
+// terms is the terms of use (EULA) the subscriptions are sold under and
+// privacy the app's privacy policy; both are linked from the foot of the
+// dialog beside the store's management link. Apple requires working links to
+// both wherever an app offers a subscription, and rejects a build without
+// them. Either may be nil, and is then not shown.
+func ShowDialog(store Store, terms, privacy *url.URL, win fyne.Window) {
+	NewDialog(store, terms, privacy, win).Show()
 }
 
 // NewDialog builds the subscription management dialog without showing it, so
-// the caller can resize it or hook SetOnClosed before Show.
-func NewDialog(store Store, win fyne.Window) dialog.Dialog {
-	m := newManager(store)
+// the caller can resize it or hook SetOnClosed before Show. The terms and
+// privacy links are as for ShowDialog.
+func NewDialog(store Store, terms, privacy *url.URL, win fyne.Window) dialog.Dialog {
+	m := newManager(store, terms, privacy)
 	d := dialog.NewCustom("Subscriptions", "Close", m, win)
 	d.SetOnClosed(m.stop)
 	d.Resize(fyne.NewSize(420, 480))
@@ -31,9 +39,10 @@ func NewDialog(store Store, win fyne.Window) dialog.Dialog {
 
 // NewManager returns the subscription management UI as a widget, for apps that
 // want to embed it in their own layout rather than show it in a dialog.
-// It loads from the store as soon as it is created.
-func NewManager(store Store) fyne.CanvasObject {
-	m := newManager(store)
+// It loads from the store as soon as it is created. The terms and privacy
+// links are as for ShowDialog.
+func NewManager(store Store, terms, privacy *url.URL) fyne.CanvasObject {
+	m := newManager(store, terms, privacy)
 	m.load()
 	return m
 }
@@ -48,7 +57,11 @@ type manager struct {
 	status  *widget.Label
 	busy    *widget.ProgressBarInfinite
 	restore *widget.Button
-	manage  *widget.Hyperlink
+	// The links along the foot: the store's management page, and the terms
+	// and privacy policy when the app gives them. A link with no URL is
+	// hidden, and the row with it when none is left.
+	manage, terms, privacy *widget.Hyperlink
+	links                  *fyne.Container
 
 	// rows is kept so purchase buttons can be disabled while one is running.
 	rows []*row
@@ -56,7 +69,7 @@ type manager struct {
 	stopped bool
 }
 
-func newManager(store Store) *manager {
+func newManager(store Store, terms, privacy *url.URL) *manager {
 	m := &manager{store: store}
 	m.ExtendBaseWidget(m)
 
@@ -67,9 +80,17 @@ func newManager(store Store) *manager {
 	m.busy = widget.NewProgressBarInfinite()
 	m.restore = widget.NewButtonWithIcon("Restore Purchases", theme.HistoryIcon(), m.restorePurchases)
 	m.manage = widget.NewHyperlink("Manage subscriptions", store.ManageURL())
-	m.manage.Alignment = fyne.TextAlignCenter
-	if m.manage.URL == nil {
-		m.manage.Hide()
+	// Short names, so the row still fits a phone beside the manage link.
+	m.terms = widget.NewHyperlink("Terms", terms)
+	m.privacy = widget.NewHyperlink("Privacy", privacy)
+	m.links = container.NewHBox()
+	for _, l := range []*widget.Hyperlink{m.manage, m.terms, m.privacy} {
+		if l.URL != nil {
+			m.links.Add(l)
+		}
+	}
+	if len(m.links.Objects) == 0 {
+		m.links.Hide()
 	}
 
 	store.SetOnChanged(func() {
@@ -82,7 +103,7 @@ func newManager(store Store) *manager {
 }
 
 func (m *manager) CreateRenderer() fyne.WidgetRenderer {
-	footer := container.NewVBox(m.status, m.busy, m.restore, m.manage)
+	footer := container.NewVBox(m.status, m.busy, m.restore, container.NewCenter(m.links))
 	content := container.NewBorder(nil, footer, nil, nil, container.NewVScroll(m.list))
 	return widget.NewSimpleRenderer(content)
 }
