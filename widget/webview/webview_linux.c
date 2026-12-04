@@ -47,6 +47,7 @@
 extern void goFrameReady(uintptr_t goHandle);
 extern void goTitleChanged(uintptr_t goHandle);
 extern void goFaviconChanged(uintptr_t goHandle);
+extern void goFullscreenChanged(uintptr_t goHandle, int fullscreen);
 
 /* ── Shared, process-wide state ────────────────────────────────────────── */
 
@@ -77,6 +78,15 @@ struct WebViewInstance {
     WPEToplevel   *toplevel;
 
     uintptr_t      goHandle;   /* opaque token for goFrameReady */
+
+    /* Loop-thread only.  visible mirrors WebView_SetVisible; needsReload is
+       set when the web process died while hidden. */
+    int            visible;
+    int            needsReload;
+
+    /* Loop-thread only.  Whether the page currently has an element in DOM
+       fullscreen, as last reported to Go. */
+    int            fullscreen;
 
     int            w;
     int            h;
@@ -336,16 +346,72 @@ static gboolean idle_set_size(gpointer data)
 
 /* ── Signal handlers ─────────────────────────────────────────────────── */
 
+/* ── Fullscreen ──────────────────────────────────────────────────────────
+   WebKit fullscreens the headless toplevel by itself when a page puts an
+   element into DOM fullscreen, but that toplevel is not a window anyone can
+   see.  Watch the transitions and tell Go, which lets the host application
+   give the widget the whole screen. */
+
+static void set_fullscreen_state(WebViewInstance *inst, int fullscreen)
+{
+    if (inst->fullscreen == fullscreen)
+        return;
+    inst->fullscreen = fullscreen;
+    goFullscreenChanged(inst->goHandle, fullscreen);
+}
+
+/* Both return FALSE so WebKit carries on with its default handling. */
+static gboolean on_enter_fullscreen(WebKitWebView *wv, gpointer data)
+{
+    (void)wv;
+    set_fullscreen_state((WebViewInstance *)data, 1);
+    return FALSE;
+}
+
+static gboolean on_leave_fullscreen(WebKitWebView *wv, gpointer data)
+{
+    (void)wv;
+    set_fullscreen_state((WebViewInstance *)data, 0);
+    return FALSE;
+}
+
+/* A page that is navigated away from may never ask to leave fullscreen. */
+static void on_load_changed(WebKitWebView *wv, WebKitLoadEvent event, gpointer data)
+{
+    (void)wv;
+    if (event == WEBKIT_LOAD_STARTED)
+        set_fullscreen_state((WebViewInstance *)data, 0);
+}
+
+static gboolean idle_exit_fullscreen(gpointer data)
+{
+    WebViewInstance *inst = (WebViewInstance *)data;
+    if (inst->webView && inst->fullscreen)
+        webkit_web_view_evaluate_javascript(inst->webView,
+            "if (document.fullscreenElement) document.exitFullscreen();"
+            "else if (document.webkitFullscreenElement) document.webkitExitFullscreen();",
+            -1, NULL, NULL, NULL, NULL, NULL);
+    return G_SOURCE_REMOVE;
+}
+
 static void on_web_process_terminated(WebKitWebView *wv,
                                       WebKitWebProcessTerminationReason reason,
                                       gpointer user_data)
 {
-    (void)user_data;
+    WebViewInstance *inst = (WebViewInstance *)user_data;
     const char *msg = "unknown";
     switch (reason) {
     case WEBKIT_WEB_PROCESS_CRASHED:               msg = "crashed";               break;
     case WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT:  msg = "exceeded memory limit";  break;
     case WEBKIT_WEB_PROCESS_TERMINATED_BY_API:      msg = "terminated by API";      break;
+    }
+    set_fullscreen_state(inst, 0);   /* the fullscreen element died with it */
+    /* Nobody is looking at a hidden view, so don't bring its page back to
+       life now — reload when it is next shown (see idle_set_visible). */
+    if (!inst->visible) {
+        fprintf(stderr, "webview_linux: web process %s — will reload when shown\n", msg);
+        inst->needsReload = 1;
+        return;
     }
     fprintf(stderr, "webview_linux: web process %s — reloading\n", msg);
     webkit_web_view_reload(wv);
@@ -546,12 +612,14 @@ static WebViewInstance *instance_create(int width, int height, uintptr_t goHandl
     /* Create the WebKitWebView bound to our shared headless display. Passing
        "display" explicitly is essential to avoid new displays created at runtime
        which would lose WPE_SETTING_DARK_MODE etc) */
-    inst->webView = g_object_ref_sink(
+    /* WPE's WebKitWebView is a plain GObject (not floating), so g_object_new
+       already hands us the one reference that idle_destroy drops. */
+    inst->webView =
         WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
                                      "display", _display,
                                      "settings", settings,
                                      "user-content-manager", ucm,
-                                     NULL)));
+                                     NULL));
     g_object_unref(settings);
     g_object_unref(ucm);   /* the web view now holds the only ref */
     if (!inst->webView) {
@@ -563,7 +631,15 @@ static WebViewInstance *instance_create(int width, int height, uintptr_t goHandl
     /* When the web process crashes or is killed for exceeding memory,
        reload the current page to restart the process. */
     g_signal_connect(inst->webView, "web-process-terminated",
-        G_CALLBACK(on_web_process_terminated), NULL);
+        G_CALLBACK(on_web_process_terminated), inst);
+
+    /* Fullscreen transitions. */
+    g_signal_connect(inst->webView, "enter-fullscreen",
+        G_CALLBACK(on_enter_fullscreen), inst);
+    g_signal_connect(inst->webView, "leave-fullscreen",
+        G_CALLBACK(on_leave_fullscreen), inst);
+    g_signal_connect(inst->webView, "load-changed",
+        G_CALLBACK(on_load_changed), inst);
 
     /* Title changes. */
     g_signal_connect(inst->webView, "notify::title",
@@ -613,6 +689,7 @@ static WebViewInstance *instance_create(int width, int height, uintptr_t goHandl
 
     /* Map the view so WPE starts rendering. */
     wpe_view_map(inst->wpeView);
+    inst->visible = 1;
 
     return inst;
 }
@@ -686,7 +763,7 @@ static gboolean idle_destroy(gpointer data)
         wpe_view_unmap(inst->wpeView);
     }
     if (inst->webView) {
-        g_signal_handlers_disconnect_by_data(inst->webView, NULL);
+        g_signal_handlers_disconnect_by_data(inst->webView, inst);
         g_object_unref(inst->webView);   /* also disposes its WPEView */
     }
     if (inst->toplevel)
@@ -784,6 +861,42 @@ void WebView_SetScale(WebViewInstance *inst, double scale)
     }
 }
 
+/* ── Visibility ──────────────────────────────────────────────────────── */
+
+typedef struct { WebViewInstance *inst; int visible; } VisibleArgs;
+
+static gboolean idle_set_visible(gpointer data)
+{
+    VisibleArgs *a = (VisibleArgs *)data;
+    WebViewInstance *inst = a->inst;
+    if (inst->wpeView && inst->visible != a->visible) {
+        inst->visible = a->visible;
+        if (a->visible) {
+            wpe_view_map(inst->wpeView);
+            if (inst->needsReload && inst->webView) {
+                inst->needsReload = 0;
+                webkit_web_view_reload(inst->webView);
+            }
+        } else {
+            wpe_view_unmap(inst->wpeView);
+        }
+    }
+    free(a);
+    return G_SOURCE_REMOVE;
+}
+
+void WebView_SetVisible(WebViewInstance *inst, int visible)
+{
+    if (!inst)
+        return;
+    VisibleArgs *a = malloc(sizeof *a);
+    if (a) {
+        a->inst    = inst;
+        a->visible = visible ? 1 : 0;
+        g_idle_add(idle_set_visible, a);
+    }
+}
+
 /* ── Appearance ──────────────────────────────────────────────────────── */
 
 static gboolean idle_set_dark_mode(gpointer data)
@@ -824,6 +937,11 @@ void WebView_GoBack(WebViewInstance *inst)    { if (inst) g_idle_add(idle_go_bac
 void WebView_GoForward(WebViewInstance *inst) { if (inst) g_idle_add(idle_go_forward, inst); }
 void WebView_Reload(WebViewInstance *inst)    { if (inst) g_idle_add(idle_reload,     inst); }
 void WebView_Stop(WebViewInstance *inst)      { if (inst) g_idle_add(idle_stop,       inst); }
+
+void WebView_ExitFullscreen(WebViewInstance *inst)
+{
+    if (inst) g_idle_add(idle_exit_fullscreen, inst);
+}
 
 /* ── Input events ────────────────────────────────────────────────────── */
 

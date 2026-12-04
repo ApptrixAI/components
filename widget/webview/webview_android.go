@@ -206,3 +206,15 @@ func (r *webViewRenderer) Layout(fyne.Size)             {}
 func (r *webViewRenderer) MinSize() fyne.Size           { return fyne.NewSize(100, 100) }
 func (r *webViewRenderer) Objects() []fyne.CanvasObject { return nil }
 func (r *webViewRenderer) Refresh()                     {}
+
+// TODO: fullscreen notifications are not yet wired on this platform.
+
+// Fullscreen reports whether the page has an element in fullscreen; it is
+// always false on this platform.
+func (w *webView) Fullscreen() bool { return false }
+
+// ExitFullscreen is a no-op on this platform.
+func (w *webView) ExitFullscreen() {}
+
+// SetOnFullscreenChanged is a no-op on this platform; the callback never fires.
+func (w *webView) SetOnFullscreenChanged(func(fullscreen bool)) {}

@@ -58,11 +58,17 @@
 extern void goFrameReady(uintptr_t goHandle);
 extern void goTitleChanged(uintptr_t goHandle);
 extern void goFaviconChanged(uintptr_t goHandle);
+extern void goFullscreenChanged(uintptr_t goHandle, int fullscreen);
 
-/* ── Minimum interval between frame copies (microseconds). ───────────────
-   Frames arriving faster than this are released back to WPE immediately
-   without the expensive pixel copy. */
+/* ── Minimum interval between frames (microseconds). ─────────────────────
+   WebKit is only told a frame is complete (allowing it to render the next)
+   once this interval has passed, capping rendering at ~60 fps. */
 #define FRAME_MIN_INTERVAL_US (1000000 / 60)   /* ~60 fps */
+
+/* Activity state of a view that is on screen (see WebView_SetVisible). */
+#define WV_SHOWN_STATE (wpe_view_activity_state_visible | \
+                        wpe_view_activity_state_focused | \
+                        wpe_view_activity_state_in_window)
 
 /* ── Per-instance state ──────────────────────────────────────────────── */
 
@@ -79,6 +85,16 @@ struct WebViewInstance {
 
     uintptr_t      goHandle;   /* opaque token for goFrameReady */
 
+    /* Loop-thread only.  visible mirrors WebView_SetVisible; needsReload is
+       set when the web process died while hidden. */
+    int            visible;
+    int            needsReload;
+
+    /* Loop-thread only.  Whether the page currently has an element in DOM
+       fullscreen, as last reported to Go. */
+    int            fullscreen;
+    guint          pendingFullscreen;   /* idle source confirming a transition */
+
     int            w;
     int            h;
     double         scale;      /* last device scale factor pushed to WebKit */
@@ -91,6 +107,8 @@ struct WebViewInstance {
     int             frameStride;
     int             frameReady;
     int64_t         lastFrameTimeUs;
+    int64_t         lastCompleteUs; /* when frame-complete was last sent */
+    guint           frameTimer;  /* pending deferred frame-complete, 0 if none */
 
     /* Coalesced mouse-move: only the latest position is dispatched. */
     pthread_mutex_t moveMu;
@@ -195,9 +213,19 @@ static const char *COLORSCHEME_SCRIPT =
 
 /* ── SHM frame export ────────────────────────────────────────────────────
    Runs on the loop thread when WebKit has a new frame.  We copy the pixels
-   out (BGRA→RGBA), then always release the buffer and signal frame-complete
-   so WebKit can render the next frame — even when we skip the copy for
-   rate-limiting, the buffer must be returned or rendering stalls. */
+   out (BGRA→RGBA) and release the buffer, then signal frame-complete so
+   WebKit can render the next frame — deferred, if needed, so frames are paced
+   to FRAME_MIN_INTERVAL_US rather than rendered as fast as possible. */
+
+static gboolean deferred_frame_complete(gpointer data)
+{
+    WebViewInstance *inst = (WebViewInstance *)data;
+    inst->frameTimer = 0;
+    inst->lastCompleteUs = g_get_monotonic_time();
+    if (inst->exportable)
+        wpe_view_backend_exportable_fdo_dispatch_frame_complete(inst->exportable);
+    return G_SOURCE_REMOVE;
+}
 
 static void on_export_shm_buffer(void *data,
                                  struct wpe_fdo_shm_exported_buffer *buffer)
@@ -205,12 +233,11 @@ static void on_export_shm_buffer(void *data,
     WebViewInstance *inst = (WebViewInstance *)data;
 
     int64_t now = g_get_monotonic_time();
-    int rate_limited = (now - inst->lastFrameTimeUs < FRAME_MIN_INTERVAL_US);
 
     struct wl_shm_buffer *shm =
         buffer ? wpe_fdo_shm_exported_buffer_get_shm_buffer(buffer) : NULL;
 
-    if (shm && !rate_limited) {
+    if (shm) {
         wl_shm_buffer_begin_access(shm);
         const uint8_t *pixels = (const uint8_t *)wl_shm_buffer_get_data(shm);
         int w      = wl_shm_buffer_get_width(shm);
@@ -240,7 +267,6 @@ static void on_export_shm_buffer(void *data,
                 inst->frameH      = h;
                 inst->frameStride = dst_stride;
                 inst->frameReady  = 1;
-                inst->lastFrameTimeUs = now;
             }
             pthread_mutex_unlock(&inst->frameMu);
         }
@@ -249,12 +275,24 @@ static void on_export_shm_buffer(void *data,
         goFrameReady(inst->goHandle);
     }
 
-    /* Always return the buffer and signal frame-complete so rendering
-       continues, whether or not we copied this frame. */
+    /* The pixels have been copied, so the buffer can go back at once. */
     if (buffer)
         wpe_view_backend_exportable_fdo_dispatch_release_shm_exported_buffer(
             inst->exportable, buffer);
-    wpe_view_backend_exportable_fdo_dispatch_frame_complete(inst->exportable);
+
+    /* Frame-complete is what lets WebKit start rendering the next frame, so
+       it is our only throttle: signalling it immediately makes WebKit render
+       as fast as the CPU/GPU allows (hundreds of fps for a simple animation).
+       Pace it to FRAME_MIN_INTERVAL_US instead. */
+    inst->lastFrameTimeUs = now;
+    int64_t due = inst->lastCompleteUs + FRAME_MIN_INTERVAL_US;
+    if (now >= due) {
+        inst->lastCompleteUs = now;
+        wpe_view_backend_exportable_fdo_dispatch_frame_complete(inst->exportable);
+    } else if (!inst->frameTimer) {
+        guint ms = (guint)((due - now + 999) / 1000);
+        inst->frameTimer = g_timeout_add(ms, deferred_frame_complete, inst);
+    }
 }
 
 static const struct wpe_view_backend_exportable_fdo_client s_exportable_client = {
@@ -323,16 +361,26 @@ static gboolean idle_set_size(gpointer data)
 
 /* ── Signal handlers ─────────────────────────────────────────────────── */
 
+static void set_fullscreen_state(WebViewInstance *inst, int fullscreen);
+
 static void on_web_process_terminated(WebKitWebView *wv,
                                       WebKitWebProcessTerminationReason reason,
                                       gpointer user_data)
 {
-    (void)user_data;
+    WebViewInstance *inst = (WebViewInstance *)user_data;
     const char *msg = "unknown";
     switch (reason) {
     case WEBKIT_WEB_PROCESS_CRASHED:               msg = "crashed";               break;
     case WEBKIT_WEB_PROCESS_EXCEEDED_MEMORY_LIMIT:  msg = "exceeded memory limit";  break;
     case WEBKIT_WEB_PROCESS_TERMINATED_BY_API:      msg = "terminated by API";      break;
+    }
+    set_fullscreen_state(inst, 0);   /* the fullscreen element died with it */
+    /* Nobody is looking at a hidden view, so don't bring its page back to
+       life now — reload when it is next shown (see idle_set_visible). */
+    if (!inst->visible) {
+        fprintf(stderr, "webview_linux(fdo): web process %s — will reload when shown\n", msg);
+        inst->needsReload = 1;
+        return;
     }
     fprintf(stderr, "webview_linux(fdo): web process %s — reloading\n", msg);
     webkit_web_view_reload(wv);
@@ -396,6 +444,65 @@ static void on_favicon_message(WebKitUserContentManager *m, JSCValue *value,
     g_free(str);
 }
 
+/* ── Fullscreen (runs on the loop thread) ────────────────────────────────
+   libwpe asks the embedder to "fullscreen the platform window" before it lets
+   an element enter DOM fullscreen; with no handler installed the request is
+   refused and the page's fullscreen button silently does nothing.  We have no
+   window of our own, so accept the request, tell Go (which lets the host
+   application give the widget the whole screen) and confirm the transition. */
+
+static void set_fullscreen_state(WebViewInstance *inst, int fullscreen)
+{
+    if (inst->fullscreen == fullscreen)
+        return;
+    inst->fullscreen = fullscreen;
+    goFullscreenChanged(inst->goHandle, fullscreen);
+}
+
+typedef struct { WebViewInstance *inst; int enable; } FullscreenArgs;
+
+/* Confirm a transition back to WebKit.  Deferred to an idle so WebKit has
+   finished issuing the request before it hears the answer. */
+static gboolean idle_fullscreen_done(gpointer data)
+{
+    FullscreenArgs *a = (FullscreenArgs *)data;
+    WebViewInstance *inst = a->inst;
+    inst->pendingFullscreen = 0;
+    if (a->enable)
+        wpe_view_backend_dispatch_did_enter_fullscreen(inst->backend);
+    else
+        wpe_view_backend_dispatch_did_exit_fullscreen(inst->backend);
+    return G_SOURCE_REMOVE;   /* args are freed by the source's destroy notify */
+}
+
+static bool on_fullscreen_request(void *userdata, bool enable)
+{
+    WebViewInstance *inst = (WebViewInstance *)userdata;
+    set_fullscreen_state(inst, enable ? 1 : 0);
+
+    /* Only the latest request needs confirming. */
+    if (inst->pendingFullscreen)
+        g_source_remove(inst->pendingFullscreen);
+    inst->pendingFullscreen = 0;
+
+    FullscreenArgs *a = malloc(sizeof *a);
+    if (!a)
+        return false;
+    a->inst   = inst;
+    a->enable = enable ? 1 : 0;
+    inst->pendingFullscreen = g_idle_add_full(G_PRIORITY_DEFAULT_IDLE,
+                                              idle_fullscreen_done, a, free);
+    return true;
+}
+
+static gboolean idle_exit_fullscreen(gpointer data)
+{
+    WebViewInstance *inst = (WebViewInstance *)data;
+    if (inst->backend && inst->fullscreen)
+        wpe_view_backend_dispatch_request_exit_fullscreen(inst->backend);
+    return G_SOURCE_REMOVE;
+}
+
 /* ── Dark mode (runs on the loop thread) ─────────────────────────────────
    The legacy stack has no shared WPEDisplay/WPESettings to carry the real
    prefers-color-scheme, so we force the color-scheme with a USER stylesheet
@@ -439,8 +546,12 @@ static void apply_dark_js(WebViewInstance *inst)
 static void on_load_changed(WebKitWebView *wv, WebKitLoadEvent event, gpointer data)
 {
     (void)wv;
+    WebViewInstance *inst = (WebViewInstance *)data;
     if (event == WEBKIT_LOAD_COMMITTED)
-        apply_dark_js((WebViewInstance *)data);
+        apply_dark_js(inst);
+    /* A page that is navigated away from may never ask to leave fullscreen. */
+    if (event == WEBKIT_LOAD_STARTED)
+        set_fullscreen_state(inst, 0);
 }
 
 /* ── One-time global initialisation (runs on the loop thread) ─────────── */
@@ -599,12 +710,14 @@ static WebViewInstance *instance_create(int width, int height, uintptr_t goHandl
         (GDestroyNotify)wpe_view_backend_exportable_fdo_destroy,
         inst->exportable);
 
-    inst->webView = g_object_ref_sink(
+    /* WPE's WebKitWebView is a plain GObject (not floating), so g_object_new
+       already hands us the one reference that idle_destroy drops. */
+    inst->webView =
         WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
                                      "backend", vb,
                                      "settings", settings,
                                      "user-content-manager", ucm,
-                                     NULL)));
+                                     NULL));
     g_object_unref(settings);
     g_object_unref(ucm);   /* the web view now holds the only ref */
     if (!inst->webView) {
@@ -618,7 +731,7 @@ static WebViewInstance *instance_create(int width, int height, uintptr_t goHandl
     /* When the web process crashes or is killed for exceeding memory,
        reload the current page to restart the process. */
     g_signal_connect(inst->webView, "web-process-terminated",
-        G_CALLBACK(on_web_process_terminated), NULL);
+        G_CALLBACK(on_web_process_terminated), inst);
 
     /* Title changes. */
     g_signal_connect(inst->webView, "notify::title",
@@ -632,10 +745,11 @@ static WebViewInstance *instance_create(int width, int height, uintptr_t goHandl
        backend gets this implicitly from wpe_view_map(); the legacy backend
        does not, and without it WebKit ignores pointer/keyboard input (no
        focus) and throttles rendering as if the page were hidden. */
-    wpe_view_backend_add_activity_state(inst->backend,
-        wpe_view_activity_state_visible |
-        wpe_view_activity_state_focused |
-        wpe_view_activity_state_in_window);
+    wpe_view_backend_add_activity_state(inst->backend, WV_SHOWN_STATE);
+    inst->visible = 1;
+
+    /* Let pages take the view fullscreen (see on_fullscreen_request). */
+    wpe_view_backend_set_fullscreen_handler(inst->backend, on_fullscreen_request, inst);
 
     return inst;
 }
@@ -703,8 +817,16 @@ static gboolean idle_destroy(gpointer data)
     DestroyArgs *a = (DestroyArgs *)data;
     WebViewInstance *inst = a->inst;
 
+    if (inst->frameTimer) {
+        g_source_remove(inst->frameTimer);
+        inst->frameTimer = 0;
+    }
+    if (inst->pendingFullscreen) {
+        g_source_remove(inst->pendingFullscreen);
+        inst->pendingFullscreen = 0;
+    }
     if (inst->webView) {
-        g_signal_handlers_disconnect_by_data(inst->webView, NULL);
+        g_signal_handlers_disconnect_by_data(inst->webView, inst);
         /* Disposing the view frees its WebKitWebViewBackend, whose destroy
            notify tears down the exportable (and its wpe_view_backend).  After
            this no further export_shm_buffer callback can fire for this inst. */
@@ -812,6 +934,42 @@ void WebView_SetScale(WebViewInstance *inst, double scale)
     }
 }
 
+/* ── Visibility ──────────────────────────────────────────────────────── */
+
+typedef struct { WebViewInstance *inst; int visible; } VisibleArgs;
+
+static gboolean idle_set_visible(gpointer data)
+{
+    VisibleArgs *a = (VisibleArgs *)data;
+    WebViewInstance *inst = a->inst;
+    if (inst->backend && inst->visible != a->visible) {
+        inst->visible = a->visible;
+        if (a->visible) {
+            wpe_view_backend_add_activity_state(inst->backend, WV_SHOWN_STATE);
+            if (inst->needsReload && inst->webView) {
+                inst->needsReload = 0;
+                webkit_web_view_reload(inst->webView);
+            }
+        } else {
+            wpe_view_backend_remove_activity_state(inst->backend, WV_SHOWN_STATE);
+        }
+    }
+    free(a);
+    return G_SOURCE_REMOVE;
+}
+
+void WebView_SetVisible(WebViewInstance *inst, int visible)
+{
+    if (!inst)
+        return;
+    VisibleArgs *a = malloc(sizeof *a);
+    if (a) {
+        a->inst    = inst;
+        a->visible = visible ? 1 : 0;
+        g_idle_add(idle_set_visible, a);
+    }
+}
+
 /* ── Appearance ──────────────────────────────────────────────────────── */
 
 typedef struct { WebViewInstance *inst; int dark; } DarkArgs;
@@ -856,6 +1014,11 @@ void WebView_GoBack(WebViewInstance *inst)    { if (inst) g_idle_add(idle_go_bac
 void WebView_GoForward(WebViewInstance *inst) { if (inst) g_idle_add(idle_go_forward, inst); }
 void WebView_Reload(WebViewInstance *inst)    { if (inst) g_idle_add(idle_reload,     inst); }
 void WebView_Stop(WebViewInstance *inst)      { if (inst) g_idle_add(idle_stop,       inst); }
+
+void WebView_ExitFullscreen(WebViewInstance *inst)
+{
+    if (inst) g_idle_add(idle_exit_fullscreen, inst);
+}
 
 /* ── Input events ────────────────────────────────────────────────────── */
 

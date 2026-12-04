@@ -34,6 +34,18 @@ type WebView interface {
 	// SetOnFaviconChanged registers a callback fired when the favicon changes.
 	// The image may be nil. Pass nil to clear it.
 	SetOnFaviconChanged(func(icon image.Image))
+
+	// Fullscreen reports whether the page currently has an element (such as a
+	// video) in fullscreen.
+	Fullscreen() bool
+	// ExitFullscreen asks the page to leave fullscreen, if it is in it.
+	ExitFullscreen()
+	// SetOnFullscreenChanged registers a callback fired when the page enters
+	// or leaves fullscreen. The web view only fills its own widget, so the
+	// application should respond by giving that widget the whole window and
+	// making the window fullscreen, and undo that when the page leaves.
+	// Pass nil to clear it. Currently only fired on Linux.
+	SetOnFullscreenChanged(func(fullscreen bool))
 }
 
 // New returns a new WebView that uses a system library to provide an embedded web widget.

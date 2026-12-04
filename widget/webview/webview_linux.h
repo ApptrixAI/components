@@ -37,12 +37,26 @@ void WebView_Destroy(WebViewInstance *inst);
 void WebView_SetFrame(WebViewInstance *inst, int x, int y, int width, int height);
 void WebView_SetScale(WebViewInstance *inst, double scale);
 
+/* Tell WebKit whether the view is on screen.  A hidden view stops rendering
+   and its page is throttled as a background page would be.  If its web process
+   dies while hidden it is not restarted until the view is next shown.
+   Instances start visible. */
+void WebView_SetVisible(WebViewInstance *inst, int visible);
+
 /* Navigation */
 void WebView_Navigate (WebViewInstance *inst, const char *url);
 void WebView_GoBack   (WebViewInstance *inst);
 void WebView_GoForward(WebViewInstance *inst);
 void WebView_Reload   (WebViewInstance *inst);
 void WebView_Stop     (WebViewInstance *inst);
+
+/* Fullscreen.  When a page puts an element into DOM fullscreen (a video's
+   fullscreen button, say) the goFullscreenChanged callback fires with 1, and
+   with 0 when it leaves again.  The view has no window of its own, so it is up
+   to the host to give the widget the whole screen in response.
+   WebView_ExitFullscreen asks the page to leave fullscreen; it is a no-op when
+   nothing is fullscreen. */
+void WebView_ExitFullscreen(WebViewInstance *inst);
 
 /* Appearance.  Dark mode is a property of the shared headless display, so it
    affects every instance; the parameter is kept for API symmetry. */

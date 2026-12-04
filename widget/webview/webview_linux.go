@@ -114,6 +114,22 @@ func goFaviconChanged(h C.uintptr_t) {
 	}
 }
 
+//export goFullscreenChanged
+func goFullscreenChanged(h C.uintptr_t, full C.int) {
+	v, ok := cgo.Handle(h).Value().(*webView)
+	if !ok {
+		return
+	}
+	on := full != 0
+	v.fullscreen.Store(on)
+	v.cbMu.Lock()
+	cb := v.onFullscreenChanged
+	v.cbMu.Unlock()
+	if cb != nil {
+		fyne.Do(func() { cb(on) })
+	}
+}
+
 type webView struct {
 	widget.BaseWidget
 	created bool
@@ -129,10 +145,21 @@ type webView struct {
 	closed   chan struct{}
 	finished chan struct{}
 
+	// renderers counts the live renderers. The engine is only told the page
+	// is visible while there is at least one, so a view whose window has
+	// closed (or which has been hidden long enough for Fyne to drop its
+	// renderer) stops rendering instead of drawing frames nobody will see.
+	renderers int
+
 	// cbMu guards the change-notification callbacks.
 	cbMu             sync.Mutex
 	onTitleChanged   func(string)
 	onFaviconChanged func(image.Image)
+
+	// fullscreen is whether the page has an element in fullscreen; set from
+	// the loop thread, read by the Fyne goroutine.
+	fullscreen          atomic.Bool
+	onFullscreenChanged func(bool)
 }
 
 func newWebView(_ fyne.Window) *webView {
@@ -377,6 +404,12 @@ func (w *webView) TypedKey(ev *fyne.KeyEvent) {
 	if !w.created {
 		return
 	}
+	// As in any browser, Escape always gets the user out of fullscreen,
+	// whether or not the page listens for it.
+	if ev.Name == fyne.KeyEscape && w.fullscreen.Load() {
+		C.WebView_ExitFullscreen(w.inst)
+		return
+	}
 	xk, ok := fyneKeyToXKB[ev.Name]
 	if !ok {
 		return
@@ -388,7 +421,18 @@ func (w *webView) TypedKey(ev *fyne.KeyEvent) {
 /* ── fyne.Widget interface ─────────────────────────────────────────── */
 
 func (w *webView) CreateRenderer() fyne.WidgetRenderer {
+	w.renderers++
+	if w.created && w.renderers == 1 {
+		C.WebView_SetVisible(w.inst, 1)
+	}
 	return &webViewRenderer{view: w}
+}
+
+func (w *webView) rendererDestroyed() {
+	w.renderers--
+	if w.created && w.renderers == 0 {
+		C.WebView_SetVisible(w.inst, 0)
+	}
 }
 
 func (w *webView) Resize(size fyne.Size) {
@@ -516,13 +560,37 @@ func (w *webView) SetOnFaviconChanged(fn func(icon image.Image)) {
 	w.cbMu.Unlock()
 }
 
+// Fullscreen reports whether the page currently has an element in fullscreen.
+func (w *webView) Fullscreen() bool {
+	return w.fullscreen.Load()
+}
+
+// ExitFullscreen asks the page to leave fullscreen. It does nothing when no
+// element is fullscreen.
+func (w *webView) ExitFullscreen() {
+	if !w.created {
+		return
+	}
+	C.WebView_ExitFullscreen(w.inst)
+}
+
+// SetOnFullscreenChanged registers a callback invoked (on the Fyne goroutine)
+// whenever the page enters or leaves fullscreen. Pass nil to clear it.
+func (w *webView) SetOnFullscreenChanged(fn func(fullscreen bool)) {
+	w.cbMu.Lock()
+	w.onFullscreenChanged = fn
+	w.cbMu.Unlock()
+}
+
 /* ── WidgetRenderer ────────────────────────────────────────────────── */
 
 type webViewRenderer struct {
 	view *webView
 }
 
-func (r *webViewRenderer) Destroy() {}
+func (r *webViewRenderer) Destroy() {
+	r.view.rendererDestroyed()
+}
 
 func (r *webViewRenderer) Layout(size fyne.Size) {
 	if r.view.img != nil {
