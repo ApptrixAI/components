@@ -46,6 +46,10 @@ type WebView interface {
 	// making the window fullscreen, and undo that when the page leaves.
 	// Pass nil to clear it. Currently only fired on Linux.
 	SetOnFullscreenChanged(func(fullscreen bool))
+
+	// SetOnCrashed registers a callback fired when the process rendering the
+	// page dies. If the crash handler is nil the process will just try a reload.
+	SetOnCrashed(func(reason string))
 }
 
 // New returns a new WebView that uses a system library to provide an embedded web widget.

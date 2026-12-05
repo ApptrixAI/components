@@ -14,6 +14,8 @@ import (
 	"image"
 	"net/url"
 	"runtime"
+	"runtime/cgo"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -30,6 +32,34 @@ type webView struct {
 	// done stops the creation-poll goroutine if the widget is closed before
 	// the native WebView ever comes up.
 	done chan struct{}
+
+	// handle routes native callbacks back to this widget. It is never
+	// deleted: the native instance outlives Close and may still call in.
+	handle cgo.Handle
+
+	// cbMu guards the change-notification callbacks.
+	cbMu      sync.Mutex
+	onCrashed func(string)
+}
+
+// goWebProcessTerminated reports whether the application has taken charge of
+// the crash; when it has not, the native side loads the page again.
+//
+//export goWebProcessTerminated
+func goWebProcessTerminated(h C.uintptr_t, reason *C.char) C.int {
+	v, ok := cgo.Handle(h).Value().(*webView)
+	if !ok {
+		return 0
+	}
+	v.cbMu.Lock()
+	cb := v.onCrashed
+	v.cbMu.Unlock()
+	if cb == nil {
+		return 0
+	}
+	msg := C.GoString(reason)
+	fyne.Do(func() { cb(msg) })
+	return 1
 }
 
 func newWebView(win fyne.Window) *webView {
@@ -45,7 +75,9 @@ func newWebView(win fyne.Window) *webView {
 		)
 	})
 
-	w := &webView{inst: C.WebView_New(), done: make(chan struct{})}
+	w := &webView{done: make(chan struct{})}
+	w.handle = cgo.NewHandle(w)
+	w.inst = C.WebView_New(C.uintptr_t(w.handle))
 	w.ExtendBaseWidget(w)
 
 	go func() {
@@ -218,3 +250,13 @@ func (w *webView) ExitFullscreen() {}
 
 // SetOnFullscreenChanged is a no-op on this platform; the callback never fires.
 func (w *webView) SetOnFullscreenChanged(func(fullscreen bool)) {}
+
+// SetOnCrashed registers a callback invoked (on the Fyne goroutine) when the
+// page's renderer dies. The native WebView is replaced with a fresh one before
+// the callback runs, so the application can load an error page into it. While
+// a callback is set the page is not reloaded automatically. Pass nil to clear it.
+func (w *webView) SetOnCrashed(fn func(reason string)) {
+	w.cbMu.Lock()
+	w.onCrashed = fn
+	w.cbMu.Unlock()
+}

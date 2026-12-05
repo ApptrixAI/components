@@ -130,6 +130,26 @@ func goFullscreenChanged(h C.uintptr_t, full C.int) {
 	}
 }
 
+// goWebProcessTerminated reports whether the application has taken charge of
+// the crash; when it has not, the C side falls back to reloading the page.
+//
+//export goWebProcessTerminated
+func goWebProcessTerminated(h C.uintptr_t, reason *C.char) C.int {
+	v, ok := cgo.Handle(h).Value().(*webView)
+	if !ok {
+		return 0
+	}
+	v.cbMu.Lock()
+	cb := v.onCrashed
+	v.cbMu.Unlock()
+	if cb == nil {
+		return 0
+	}
+	msg := C.GoString(reason)
+	fyne.Do(func() { cb(msg) })
+	return 1
+}
+
 type webView struct {
 	widget.BaseWidget
 	created bool
@@ -160,6 +180,8 @@ type webView struct {
 	// the loop thread, read by the Fyne goroutine.
 	fullscreen          atomic.Bool
 	onFullscreenChanged func(bool)
+
+	onCrashed func(string)
 }
 
 func newWebView(_ fyne.Window) *webView {
@@ -204,9 +226,17 @@ func newWebView(_ fyne.Window) *webView {
 				return
 			case <-w.frameCh:
 			}
-			now := time.Now()
-			if now.Sub(lastRefresh) < minInterval {
-				continue
+			// A frame that arrives too soon after the last is held back
+			// until the interval is up, not dropped: it may be the last
+			// one the page draws, and dropping it would leave the view
+			// showing the frame before. Any that arrive while waiting
+			// are superseded, as copyFrame always takes the newest.
+			if wait := minInterval - time.Since(lastRefresh); wait > 0 {
+				select {
+				case <-w.closed:
+					return
+				case <-time.After(wait):
+				}
 			}
 			w.copyFrame()
 			lastRefresh = time.Now()
@@ -579,6 +609,15 @@ func (w *webView) ExitFullscreen() {
 func (w *webView) SetOnFullscreenChanged(fn func(fullscreen bool)) {
 	w.cbMu.Lock()
 	w.onFullscreenChanged = fn
+	w.cbMu.Unlock()
+}
+
+// SetOnCrashed registers a callback invoked (on the Fyne goroutine) when the
+// page's web process dies. While one is set the page is not reloaded
+// automatically. Pass nil to clear it.
+func (w *webView) SetOnCrashed(fn func(reason string)) {
+	w.cbMu.Lock()
+	w.onCrashed = fn
 	w.cbMu.Unlock()
 }
 

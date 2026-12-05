@@ -48,6 +48,7 @@ extern void goFrameReady(uintptr_t goHandle);
 extern void goTitleChanged(uintptr_t goHandle);
 extern void goFaviconChanged(uintptr_t goHandle);
 extern void goFullscreenChanged(uintptr_t goHandle, int fullscreen);
+extern int  goWebProcessTerminated(uintptr_t goHandle, const char *reason);
 
 /* ── Shared, process-wide state ────────────────────────────────────────── */
 
@@ -406,6 +407,13 @@ static void on_web_process_terminated(WebKitWebView *wv,
     case WEBKIT_WEB_PROCESS_TERMINATED_BY_API:      msg = "terminated by API";      break;
     }
     set_fullscreen_state(inst, 0);   /* the fullscreen element died with it */
+    /* An application with a crash handler decides what happens next; reloading
+       here as well would race it, and loops forever on a page that always
+       takes its web process down. */
+    if (goWebProcessTerminated(inst->goHandle, msg)) {
+        fprintf(stderr, "webview_linux: web process %s — reported to application\n", msg);
+        return;
+    }
     /* Nobody is looking at a hidden view, so don't bring its page back to
        life now — reload when it is next shown (see idle_set_visible). */
     if (!inst->visible) {

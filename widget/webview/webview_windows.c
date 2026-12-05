@@ -28,6 +28,7 @@
 /* Exported from Go (see the //export directives in webview_windows.go). */
 extern void goTitleChanged(uintptr_t goHandle);
 extern void goFaviconChanged(uintptr_t goHandle);
+extern int  goWebProcessTerminated(uintptr_t goHandle, const char *reason);
 
 /* ── COM vtable slot indices ─────────────────────────────────────────── */
 
@@ -46,12 +47,18 @@ extern void goFaviconChanged(uintptr_t goHandle);
 #define WV_NAVIGATE           5
 #define WV_ADD_NAV_STARTING   7
 #define WV_ADD_NAV_COMPLETED  15
+#define WV_ADD_PROCESS_FAILED 25
 #define WV_ADD_SCRIPT_ON_DOC  27  /* AddScriptToExecuteOnDocumentCreated */
 #define WV_RELOAD             31
 #define WV_ADD_WEB_MESSAGE    34  /* add_WebMessageReceived */
 #define WV_GOBACK             40
 #define WV_GOFORWARD          41
 #define WV_STOP               43
+
+/* ICoreWebView2ProcessFailedEventArgs (IUnknown + 1 method) */
+#define WVFAIL_GET_KIND       3   /* get_ProcessFailedKind */
+/* COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED */
+#define WVFAIL_KIND_RENDER_EXITED 1
 
 /* ICoreWebView2WebMessageReceivedEventArgs (IUnknown + 3 methods) */
 #define WVMSG_TRY_GET_STRING  5   /* TryGetWebMessageAsString */
@@ -85,6 +92,10 @@ static const GUID IID_NavCompHandler =
 /* ICoreWebView2WebMessageReceivedEventHandler */
 static const GUID IID_WebMsgHandler =
     {0x57213f19,0x00e6,0x49fa,{0x8e,0x07,0x89,0x8e,0xa0,0x1e,0xcb,0xd2}};
+
+/* ICoreWebView2ProcessFailedEventHandler */
+static const GUID IID_ProcFailedHandler =
+    {0x79e0aea4,0x990b,0x42d9,{0xaa,0x1d,0x0f,0xcc,0x2e,0x5b,0xc7,0xf1}};
 
 /* The AddScriptToExecuteOnDocumentCreated completion handler is only ever
    AddRef'd and Invoked by WebView2 (never QueryInterface'd for its own IID),
@@ -169,6 +180,7 @@ struct WebViewInstance {
     Handler navCompHandler;
     Handler webMsgHandler;
     Handler addScriptHandler;
+    Handler procFailedHandler;
 };
 
 /* ── Parent HWND subclass for focus management ───────────────────────── */
@@ -408,6 +420,33 @@ static void *webMsgVtbl[] = {
     Handler_QueryInterface, Handler_AddRef, Handler_Release, WebMsg_Invoke
 };
 
+/* ── ProcessFailed handler (render process crash) ────────────────────── */
+
+/* Only the death of the page's own render process is reported: the view
+   survives that and can load another page, which is what an application's
+   crash handler will want to do.  The other kinds are either not fatal to the
+   page (GPU, utility) or take the whole WebView2 down with them (browser
+   process), where there is nothing left to show an error in.  With no crash
+   handler set WebView2 is left to show its own error page, as before. */
+static HRESULT STDMETHODCALLTYPE ProcFailed_Invoke(
+        Handler *this, void *sender, void *args) {
+    (void)sender;
+    if (!args) return S_OK;
+
+    int kind = -1;
+    HRESULT hr = ((HRESULT (STDMETHODCALLTYPE *)(void *, int *))(
+        VTBL(args)[WVFAIL_GET_KIND]))(args, &kind);
+    if (SUCCEEDED(hr) && kind == WVFAIL_KIND_RENDER_EXITED) {
+        this->inst->isLoading = 0;
+        goWebProcessTerminated(this->inst->goHandle, "crashed");
+    }
+    return S_OK;
+}
+
+static void *procFailedVtbl[] = {
+    Handler_QueryInterface, Handler_AddRef, Handler_Release, ProcFailed_Invoke
+};
+
 /* ── AddScriptToExecuteOnDocumentCreated completion handler (no-op) ───── */
 
 static HRESULT STDMETHODCALLTYPE AddScript_Invoke(
@@ -453,6 +492,11 @@ static HRESULT STDMETHODCALLTYPE CtlCompleted_Invoke(
     ((HRESULT (STDMETHODCALLTYPE *)(void *, void *, long long *))(
         VTBL(inst->webView)[WV_ADD_NAV_COMPLETED]))(
             inst->webView, &inst->navCompHandler, &token);
+
+    /* Hear about the page's render process dying. */
+    ((HRESULT (STDMETHODCALLTYPE *)(void *, void *, long long *))(
+        VTBL(inst->webView)[WV_ADD_PROCESS_FAILED]))(
+            inst->webView, &inst->procFailedHandler, &token);
 
     /* Receive title/favicon messages posted by the injected script, and inject
        that script at document creation for every page. */
@@ -648,6 +692,8 @@ WebViewInstance *WebView_Create(uintptr_t hwnd, uintptr_t goHandle) {
         (Handler){ webMsgVtbl,       1, &IID_WebMsgHandler,   inst };
     inst->addScriptHandler =
         (Handler){ addScriptVtbl,    1, &IID_IUnknown_local,  inst };
+    inst->procFailedHandler =
+        (Handler){ procFailedVtbl,   1, &IID_ProcFailedHandler, inst };
 
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 

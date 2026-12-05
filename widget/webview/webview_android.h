@@ -3,6 +3,7 @@
 
 #include <jni.h>
 #include <stddef.h>
+#include <stdint.h>
 
 /* An opaque per-widget web view.  Several instances may coexist in one
    process — each owns its own android.webkit.WebView added to the window
@@ -13,8 +14,9 @@ typedef struct WebViewInstance WebViewInstance;
 /* One-time process-wide JNI initialisation. */
 void WebView_Init(JavaVM *vm, JNIEnv *env, jobject ctx);
 
-/* Allocate a new (not-yet-created) instance and register it. */
-WebViewInstance *WebView_New(void);
+/* Allocate a new (not-yet-created) instance and register it.  goHandle is an
+   opaque token passed back to the goWebProcessTerminated callback. */
+WebViewInstance *WebView_New(uintptr_t goHandle);
 
 /* Request creation of the native WebView for inst (idempotent).  Returns 1
    once the WebView exists, 0 while creation is still pending. */

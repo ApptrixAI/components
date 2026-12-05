@@ -15,6 +15,7 @@ struct WebViewInstance {
     WKWebView *webView;
     NSView    *contentView;
     AppleMeta  meta;
+    id         crashDelegate;   /* owned; see FyneCrash_Install */
 };
 
 WebViewInstance *WebView_Create(uintptr_t nsWindow, uintptr_t goHandle) {
@@ -41,6 +42,7 @@ WebViewInstance *WebView_Create(uintptr_t nsWindow, uintptr_t goHandle) {
         [contentView addSubview:webView];
 
         inst->webView     = webView;             /* keep the +1 from alloc */
+        inst->crashDelegate = FyneCrash_Install(webView, goHandle);
         inst->contentView = [contentView retain];
     }
     return inst;
@@ -54,6 +56,7 @@ void WebView_Destroy(WebViewInstance *inst) {
             /* Detach the message handler first so no callback can fire into
                the meta we are about to free. */
             FyneMeta_Uninstall(inst->webView);
+            FyneCrash_Uninstall(inst->webView, inst->crashDelegate);
             [inst->webView removeFromSuperview];
             [inst->webView release];
             [inst->contentView release];

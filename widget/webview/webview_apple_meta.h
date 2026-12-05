@@ -21,6 +21,7 @@
 /* Exported from Go (see the //export directives in the platform .go files). */
 extern void goTitleChanged(uintptr_t goHandle);
 extern void goFaviconChanged(uintptr_t goHandle);
+extern int  goWebProcessTerminated(uintptr_t goHandle, const char *reason);
 
 /* Cached page metadata, guarded by mu and read out by the Go side on demand.
    Embedded in each platform's WebViewInstance struct. */
@@ -196,6 +197,44 @@ static inline void FyneMeta_Uninstall(WKWebView *webView) {
     WKUserContentController *ucc = webView.configuration.userContentController;
     [ucc removeScriptMessageHandlerForName:@"fyneMeta"];
     [ucc removeAllUserScripts];
+}
+
+/* ── Web content process crash delegate ──────────────────────────────── */
+
+/* A WKWebView whose content process dies simply goes blank.  This navigation
+   delegate hears about it and tells Go; when the application has no crash
+   handler it reloads the page, which is what brings the process back.
+
+   Like FyneMetaHandler it does not declare <WKNavigationDelegate>
+   conformance, to avoid the protocol's link symbol on iOS device builds; all
+   of that protocol's methods are optional, so implementing just this one is
+   enough. */
+@interface FyneCrashDelegate : NSObject
+@property (nonatomic, assign) uintptr_t goHandle;
+@end
+
+@implementation FyneCrashDelegate
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    if (goWebProcessTerminated(self.goHandle, "crashed")) return;
+    [webView reload];
+}
+
+@end
+
+/* Installs the crash delegate on webView.  navigationDelegate is a weak
+   reference, so the returned object is owned by the caller, who hands it back
+   to FyneCrash_Uninstall on teardown. */
+static inline id FyneCrash_Install(WKWebView *webView, uintptr_t goHandle) {
+    FyneCrashDelegate *delegate = [[FyneCrashDelegate alloc] init];
+    delegate.goHandle = goHandle;
+    webView.navigationDelegate = (id)delegate;
+    return delegate;
+}
+
+static inline void FyneCrash_Uninstall(WKWebView *webView, id delegate) {
+    webView.navigationDelegate = nil;
+    [delegate release];
 }
 
 #endif // WEBVIEW_APPLE_META_H

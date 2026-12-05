@@ -33,6 +33,27 @@ type webView struct {
 	cbMu             sync.Mutex
 	onTitleChanged   func(string)
 	onFaviconChanged func(image.Image)
+	onCrashed        func(string)
+}
+
+// goWebProcessTerminated reports whether the application has taken charge of
+// the crash; when it has not, the native side falls back to its own handling.
+//
+//export goWebProcessTerminated
+func goWebProcessTerminated(h C.uintptr_t, reason *C.char) C.int {
+	v, ok := cgo.Handle(h).Value().(*webView)
+	if !ok {
+		return 0
+	}
+	v.cbMu.Lock()
+	cb := v.onCrashed
+	v.cbMu.Unlock()
+	if cb == nil {
+		return 0
+	}
+	msg := C.GoString(reason)
+	fyne.Do(func() { cb(msg) })
+	return 1
 }
 
 //export goTitleChanged
@@ -273,3 +294,12 @@ func (w *webView) ExitFullscreen() {}
 
 // SetOnFullscreenChanged is a no-op on this platform; the callback never fires.
 func (w *webView) SetOnFullscreenChanged(func(fullscreen bool)) {}
+
+// SetOnCrashed registers a callback invoked (on the Fyne goroutine) when the
+// page's web process dies. While one is set the page is not reloaded
+// automatically. Pass nil to clear it.
+func (w *webView) SetOnCrashed(fn func(reason string)) {
+	w.cbMu.Lock()
+	w.onCrashed = fn
+	w.cbMu.Unlock()
+}
