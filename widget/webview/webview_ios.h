@@ -26,7 +26,8 @@ void WebView_GoForward(WebViewInstance *inst);
 void WebView_Reload(WebViewInstance *inst);
 void WebView_Stop(WebViewInstance *inst);
 int WebView_IsLoading(WebViewInstance *inst);
-const char* WebView_GetURL(WebViewInstance *inst);
+/* Current page URL, newly-allocated (NULL if none); the caller frees it. */
+char *WebView_CopyURL(WebViewInstance *inst);
 
 /* Take a picture of the page as currently displayed.  The result is delivered
    asynchronously, on the main thread, to goSnapshotReady(snapshotID, ...) as

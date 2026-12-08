@@ -6,6 +6,7 @@
 #import <dlfcn.h>
 
 #include <stdlib.h>
+#include <string.h>
 
 static void ensureWebKitLoaded(void) {
     static dispatch_once_t onceToken;
@@ -140,12 +141,18 @@ void WebView_SetVisible(WebViewInstance *inst, int visible) {
 }
 
 void WebView_SetDarkMode(WebViewInstance *inst, int dark) {
-    if (inst == NULL || inst->webView == nil) return;
+    if (inst == NULL) return;
 
-    if (dark) {
-        inst->webView.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    void (^block)(void) = ^{
+        if (inst->webView == nil) return;
+        inst->webView.overrideUserInterfaceStyle =
+            dark ? UIUserInterfaceStyleDark : UIUserInterfaceStyleLight;
+    };
+
+    if ([NSThread isMainThread]) {
+        block();
     } else {
-        inst->webView.overrideUserInterfaceStyle = UIUserInterfaceStyleLight;
+        dispatch_async(dispatch_get_main_queue(), block);
     }
 }
 
@@ -229,15 +236,42 @@ void WebView_Stop(WebViewInstance *inst) {
 }
 
 int WebView_IsLoading(WebViewInstance *inst) {
-    if (inst == NULL || inst->webView == nil) return 0;
-    return inst->webView.isLoading ? 1 : 0;
+    if (inst == NULL) return 0;
+
+    __block int loading = 0;
+    void (^block)(void) = ^{
+        if (inst->webView != nil) loading = inst->webView.isLoading ? 1 : 0;
+    };
+
+    /* The answer is needed now, so this one waits for the main thread. */
+    if ([NSThread isMainThread]) {
+        block();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), block);
+    }
+    return loading;
 }
 
-const char* WebView_GetURL(WebViewInstance *inst) {
-    if (inst == NULL || inst->webView == nil) return "";
-    NSString *url = inst->webView.URL.absoluteString;
-    if (url == nil) return "";
-    return [url UTF8String];
+char *WebView_CopyURL(WebViewInstance *inst) {
+    if (inst == NULL) return NULL;
+
+    __block char *copy = NULL;
+    void (^block)(void) = ^{
+        @autoreleasepool {
+            if (inst->webView == nil) return;
+            /* Copied here: the NSString belongs to the main thread's
+               autorelease pool and may be gone once the block returns. */
+            const char *url = inst->webView.URL.absoluteString.UTF8String;
+            if (url != NULL) copy = strdup(url);
+        }
+    };
+
+    if ([NSThread isMainThread]) {
+        block();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), block);
+    }
+    return copy;
 }
 
 void WebView_Snapshot(WebViewInstance *inst, uintptr_t snapshotID) {

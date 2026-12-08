@@ -125,6 +125,8 @@ func newWebView(win fyne.Window) *webView {
 		}
 		w.inst = inst
 		w.created = true
+		// The theme was first applied before the native view existed.
+		w.syncTheme()
 		w.updateFrame()
 		// A view created for a background tab must not steal the front.
 		w.setVisible(w.Visible())
@@ -247,7 +249,12 @@ func (w *webView) Close() {
 }
 
 func (w *webView) CurrentURL() *url.URL {
-	u, _ := url.Parse(C.GoString(C.WebView_GetURL(w.inst)))
+	cs := C.WebView_CopyURL(w.inst)
+	if cs == nil {
+		return &url.URL{}
+	}
+	defer C.free(unsafe.Pointer(cs))
+	u, _ := url.Parse(C.GoString(cs))
 	return u
 }
 
