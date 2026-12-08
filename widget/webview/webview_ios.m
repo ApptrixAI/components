@@ -152,7 +152,10 @@ void WebView_SetDarkMode(WebViewInstance *inst, int dark) {
 void WebView_Navigate(WebViewInstance *inst, const char *url) {
     if (inst == NULL || url == NULL) return;
     NSString *urlString = [NSString stringWithUTF8String:url];
-    if (![urlString hasPrefix:@"http://"] && ![urlString hasPrefix:@"https://"]) {
+    /* Only bare addresses get a scheme: leave http(s)://, file:// and the
+       scheme-only forms (data:, about:) as they are. */
+    if ([urlString rangeOfString:@"://"].location == NSNotFound &&
+        ![urlString hasPrefix:@"data:"] && ![urlString hasPrefix:@"about:"]) {
         urlString = [@"https://" stringByAppendingString:urlString];
     }
 
