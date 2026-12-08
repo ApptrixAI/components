@@ -35,6 +35,10 @@ void WebView_GoForward(WebViewInstance *inst);
 void WebView_Reload(WebViewInstance *inst);
 void WebView_Stop(WebViewInstance *inst);
 int WebView_IsLoading(WebViewInstance *inst);
+/* Whether the page has an element in fullscreen, and a request for it to
+   leave.  The element is shown over the whole screen by the native side. */
+int WebView_IsFullscreen(WebViewInstance *inst);
+void WebView_ExitFullscreen(WebViewInstance *inst);
 /* The current URL as a malloc'd copy for the caller to free, or NULL if there
    is none yet. */
 char *WebView_CopyURL(WebViewInstance *inst);

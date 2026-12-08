@@ -44,7 +44,9 @@ type WebView interface {
 	// or leaves fullscreen. The web view only fills its own widget, so the
 	// application should respond by giving that widget the whole window and
 	// making the window fullscreen, and undo that when the page leaves.
-	// Pass nil to clear it. Currently only fired on Linux.
+	// Pass nil to clear it. Currently only fired on Linux: on macOS and
+	// mobile the platform shows the fullscreen element over the whole
+	// screen itself, so there is nothing for the application to do.
 	SetOnFullscreenChanged(func(fullscreen bool))
 
 	// Freeze prepares the web view to be covered by other content, such as a

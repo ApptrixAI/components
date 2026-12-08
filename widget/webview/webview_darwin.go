@@ -304,16 +304,26 @@ func (w *webView) SetOnFaviconChanged(fn func(icon image.Image)) {
 	w.cbMu.Unlock()
 }
 
-// TODO: fullscreen notifications are not yet wired on this platform.
+// Fullscreen reports whether the page has an element in fullscreen. It is
+// always false before macOS 13.
+func (w *webView) Fullscreen() bool {
+	if !w.created {
+		return false
+	}
+	return C.WebView_IsFullscreen(w.inst) != 0
+}
 
-// Fullscreen reports whether the page has an element in fullscreen; it is
-// always false on this platform.
-func (w *webView) Fullscreen() bool { return false }
+// ExitFullscreen asks the page to leave fullscreen, if it is in it.
+func (w *webView) ExitFullscreen() {
+	if !w.created {
+		return
+	}
+	C.WebView_ExitFullscreen(w.inst)
+}
 
-// ExitFullscreen is a no-op on this platform.
-func (w *webView) ExitFullscreen() {}
-
-// SetOnFullscreenChanged is a no-op on this platform; the callback never fires.
+// SetOnFullscreenChanged is a no-op on this platform: WebKit presents the
+// fullscreen element in a window of its own, so the application has nothing
+// to rearrange and the callback never fires.
 func (w *webView) SetOnFullscreenChanged(func(fullscreen bool)) {}
 
 // SetOnCrashed registers a callback invoked (on the Fyne goroutine) when the

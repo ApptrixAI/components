@@ -33,6 +33,12 @@ WebViewInstance *WebView_Create(uintptr_t nsWindow, uintptr_t goHandle) {
         WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
         /* Must be wired into the config before the view is created from it. */
         FyneMeta_Install(config, &inst->meta);
+        /* Without this, pages are told the browser cannot do fullscreen.
+           With it WebKit presents the element in a fullscreen window of its
+           own, so there is nothing for the application to rearrange. */
+        if (@available(macOS 12.3, *)) {
+            config.preferences.elementFullscreenEnabled = YES;
+        }
 
         WKWebView *webView = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:config];
         [config release];
@@ -69,8 +75,32 @@ void WebView_Destroy(WebViewInstance *inst) {
     free(inst);
 }
 
+/* While the page is fullscreen the view lives in WebKit's fullscreen window,
+   which puts it back where it was afterwards: it must be left alone. */
+static BOOL isFullscreen(WebViewInstance *inst) {
+    if (@available(macOS 13.0, *)) {
+        return inst->webView.fullscreenState != WKFullscreenStateNotInFullscreen;
+    }
+    return NO;
+}
+
+int WebView_IsFullscreen(WebViewInstance *inst) {
+    if (inst == NULL || inst->webView == nil) return 0;
+    return isFullscreen(inst) ? 1 : 0;
+}
+
+void WebView_ExitFullscreen(WebViewInstance *inst) {
+    if (inst == NULL || inst->webView == nil) return;
+    [inst->webView evaluateJavaScript:
+        @"if (document.fullscreenElement || document.webkitFullscreenElement) {"
+         "  (document.exitFullscreen || document.webkitExitFullscreen).call(document);"
+         "}"
+                    completionHandler:nil];
+}
+
 void WebView_SetFrame(WebViewInstance *inst, double x, double y, double width, double height) {
     if (inst == NULL || inst->webView == nil || inst->contentView == nil) return;
+    if (isFullscreen(inst)) return;
 
     // Convert from top-left origin (Fyne) to bottom-left origin (macOS)
     CGFloat contentHeight = inst->contentView.bounds.size.height;
@@ -81,6 +111,7 @@ void WebView_SetFrame(WebViewInstance *inst, double x, double y, double width, d
 void WebView_SetVisible(WebViewInstance *inst, int visible) {
     if (inst == NULL || inst->webView == nil) return;
 
+    if (isFullscreen(inst)) return;
     inst->webView.hidden = visible ? NO : YES;
     if (visible && inst->contentView != nil) {
         // Re-order (without detaching) so the visible view sits above others.

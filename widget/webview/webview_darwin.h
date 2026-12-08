@@ -30,6 +30,12 @@ void WebView_Stop(WebViewInstance *inst);
 int WebView_IsLoading(WebViewInstance *inst);
 const char* WebView_GetURL(WebViewInstance *inst);
 
+/* Whether the page has an element in fullscreen (always 0 before macOS 13),
+   and a request for it to leave.  WebKit shows the element in a fullscreen
+   window of its own. */
+int  WebView_IsFullscreen(WebViewInstance *inst);
+void WebView_ExitFullscreen(WebViewInstance *inst);
+
 /* Take a picture of the page as currently displayed.  The result is delivered
    asynchronously, on the main thread, to goSnapshotReady(snapshotID, ...) as
    premultiplied RGBA8888 at device pixel size, or with NULL pixels on
