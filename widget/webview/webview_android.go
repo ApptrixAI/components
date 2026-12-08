@@ -79,6 +79,7 @@ func newWebView(win fyne.Window) *webView {
 	w.handle = cgo.NewHandle(w)
 	w.inst = C.WebView_New(C.uintptr_t(w.handle))
 	w.ExtendBaseWidget(w)
+	w.syncTheme() // the native view is created with the theme known here
 
 	go func() {
 		runtime.LockOSThread()
@@ -95,6 +96,8 @@ func newWebView(win fyne.Window) *webView {
 				fyne.Do(func() {
 					w.updateFrame()
 					w.syncTheme()
+					// A view created for a background tab must not cover the front.
+					w.setVisible(w.Visible())
 				})
 			} else {
 				time.Sleep(100 * time.Millisecond)
@@ -133,6 +136,30 @@ func (w *webView) Resize(size fyne.Size) {
 func (w *webView) Move(pos fyne.Position) {
 	w.BaseWidget.Move(pos)
 	w.updateFrame()
+}
+
+// Show reveals the native view.
+func (w *webView) Show() {
+	w.BaseWidget.Show()
+	w.setVisible(true)
+	w.updateFrame()
+}
+
+// Hide takes the native view off screen.
+func (w *webView) Hide() {
+	w.BaseWidget.Hide()
+	w.setVisible(false)
+}
+
+func (w *webView) setVisible(visible bool) {
+	if !w.created {
+		return
+	}
+	v := C.int(0)
+	if visible {
+		v = 1
+	}
+	C.WebView_SetVisible(w.inst, v)
 }
 
 func (w *webView) updateFrame() {
@@ -219,7 +246,12 @@ func (w *webView) CurrentURL() *url.URL {
 	if !w.created {
 		return &url.URL{}
 	}
-	u, _ := url.Parse(C.GoString(C.WebView_GetURL(w.inst)))
+	cs := C.WebView_CopyURL(w.inst)
+	if cs == nil {
+		return &url.URL{}
+	}
+	defer C.free(unsafe.Pointer(cs))
+	u, _ := url.Parse(C.GoString(cs))
 	return u
 }
 

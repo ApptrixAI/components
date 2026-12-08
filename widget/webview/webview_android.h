@@ -27,6 +27,7 @@ int WebView_TryCreate(WebViewInstance *inst);
 void WebView_Destroy(WebViewInstance *inst);
 
 void WebView_SetFrame(WebViewInstance *inst, double x, double y, double width, double height);
+void WebView_SetVisible(WebViewInstance *inst, int visible);
 void WebView_SetDarkMode(WebViewInstance *inst, int dark);
 void WebView_Navigate(WebViewInstance *inst, const char *url);
 void WebView_GoBack(WebViewInstance *inst);
@@ -34,6 +35,8 @@ void WebView_GoForward(WebViewInstance *inst);
 void WebView_Reload(WebViewInstance *inst);
 void WebView_Stop(WebViewInstance *inst);
 int WebView_IsLoading(WebViewInstance *inst);
-const char* WebView_GetURL(WebViewInstance *inst);
+/* The current URL as a malloc'd copy for the caller to free, or NULL if there
+   is none yet. */
+char *WebView_CopyURL(WebViewInstance *inst);
 
 #endif
