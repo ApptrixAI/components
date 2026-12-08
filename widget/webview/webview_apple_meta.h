@@ -13,6 +13,7 @@
 #import <Foundation/Foundation.h>
 #import <WebKit/WebKit.h>
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -22,6 +23,40 @@
 extern void goTitleChanged(uintptr_t goHandle);
 extern void goFaviconChanged(uintptr_t goHandle);
 extern int  goWebProcessTerminated(uintptr_t goHandle, const char *reason);
+/* pixels is premultiplied RGBA8888, top row first, valid only for the call;
+   NULL if the picture could not be taken. */
+extern void goSnapshotReady(uintptr_t snapshotID, uint8_t *pixels, int width, int height);
+
+/* Hand a WKWebView snapshot (NULL on failure) to goSnapshotReady.  Called on
+   the main thread from the snapshot completion handler. */
+static void FyneSnapshot_Deliver(CGImageRef cg, uintptr_t snapshotID) {
+    uint8_t *buf = NULL;
+    size_t w = 0, h = 0;
+    if (cg != NULL) {
+        w = CGImageGetWidth(cg);
+        h = CGImageGetHeight(cg);
+    }
+    if (w > 0 && h > 0 && w <= INT_MAX && h <= INT_MAX) {
+        buf = calloc(w * h, 4);
+    }
+    if (buf != NULL) {
+        /* Redraw into a known layout: sRGB, premultiplied RGBA, top row
+           first — which is what Go's image.RGBA holds. */
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef ctx = CGBitmapContextCreate(buf, w, h, 8, w * 4, cs,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(cs);
+        if (ctx != NULL) {
+            CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), cg);
+            CGContextRelease(ctx);
+        } else {
+            free(buf);
+            buf = NULL;
+        }
+    }
+    goSnapshotReady(snapshotID, buf, (int)w, (int)h);
+    free(buf);
+}
 
 /* Cached page metadata, guarded by mu and read out by the Go side on demand.
    Embedded in each platform's WebViewInstance struct. */

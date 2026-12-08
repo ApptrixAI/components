@@ -240,6 +240,32 @@ const char* WebView_GetURL(WebViewInstance *inst) {
     return [url UTF8String];
 }
 
+void WebView_Snapshot(WebViewInstance *inst, uintptr_t snapshotID) {
+    if (inst == NULL) return;
+
+    void (^block)(void) = ^{
+        if (inst->webView == nil) return;
+
+        /* The default configuration captures the visible bounds at device
+           scale, after pending screen updates.  The completion block
+           deliberately captures nothing of inst, which may be destroyed
+           before WebKit calls back. */
+        Class configClass = NSClassFromString(@"WKSnapshotConfiguration");
+        WKSnapshotConfiguration *config = [[configClass alloc] init];
+        [inst->webView takeSnapshotWithConfiguration:config
+                                   completionHandler:^(UIImage *image, NSError *error) {
+            FyneSnapshot_Deliver(image == nil ? NULL : image.CGImage, snapshotID);
+        }];
+        [config release];
+    };
+
+    if ([NSThread isMainThread]) {
+        block();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), block);
+    }
+}
+
 char *WebView_CopyTitle(WebViewInstance *inst) {
     if (inst == NULL) return NULL;
     return AppleMeta_CopyTitle(&inst->meta);

@@ -260,3 +260,9 @@ func (w *webView) SetOnCrashed(fn func(reason string)) {
 	w.onCrashed = fn
 	w.cbMu.Unlock()
 }
+
+// Freeze is a no-op on this platform.
+func (w *webView) Freeze() {}
+
+// Thaw is a no-op on this platform.
+func (w *webView) Thaw() {}

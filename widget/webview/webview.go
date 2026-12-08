@@ -47,6 +47,15 @@ type WebView interface {
 	// Pass nil to clear it. Currently only fired on Linux.
 	SetOnFullscreenChanged(func(fullscreen bool))
 
+	// Freeze prepares the web view to be covered by other content, such as a
+	// dialog. On platforms that draw the page in a native view, which nothing
+	// in the canvas can draw over, the page is replaced with a still picture
+	// of itself until Thaw is called. Each Freeze must be matched by a Thaw.
+	Freeze()
+	// Thaw undoes one Freeze, returning to the live page once every Freeze
+	// has been undone.
+	Thaw()
+
 	// SetOnCrashed registers a callback fired when the process rendering the
 	// page dies. If the crash handler is nil the process will just try a reload.
 	SetOnCrashed(func(reason string))

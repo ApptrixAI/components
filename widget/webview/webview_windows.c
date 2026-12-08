@@ -19,7 +19,9 @@
 #define COBJMACROS
 #include <windows.h>
 #include <objbase.h>
+#include <ole2.h>      /* CreateStreamOnHGlobal, GetHGlobalFromStream */
 #include <wincrypt.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -29,6 +31,8 @@
 extern void goTitleChanged(uintptr_t goHandle);
 extern void goFaviconChanged(uintptr_t goHandle);
 extern int  goWebProcessTerminated(uintptr_t goHandle, const char *reason);
+/* data is only valid for the call; NULL if the picture could not be taken. */
+extern void goSnapshotReady(uintptr_t snapshotID, uint8_t *data, int size);
 
 /* ── COM vtable slot indices ─────────────────────────────────────────── */
 
@@ -49,6 +53,7 @@ extern int  goWebProcessTerminated(uintptr_t goHandle, const char *reason);
 #define WV_ADD_NAV_COMPLETED  15
 #define WV_ADD_PROCESS_FAILED 25
 #define WV_ADD_SCRIPT_ON_DOC  27  /* AddScriptToExecuteOnDocumentCreated */
+#define WV_CAPTURE_PREVIEW    30
 #define WV_RELOAD             31
 #define WV_ADD_WEB_MESSAGE    34  /* add_WebMessageReceived */
 #define WV_GOBACK             40
@@ -96,6 +101,10 @@ static const GUID IID_WebMsgHandler =
 /* ICoreWebView2ProcessFailedEventHandler */
 static const GUID IID_ProcFailedHandler =
     {0x79e0aea4,0x990b,0x42d9,{0xaa,0x1d,0x0f,0xcc,0x2e,0x5b,0xc7,0xf1}};
+
+/* ICoreWebView2CapturePreviewCompletedHandler */
+static const GUID IID_CaptureHandler =
+    {0x697e05e9,0x3d8f,0x45fa,{0x96,0xf4,0x8f,0xfe,0x1e,0xde,0xda,0xf5}};
 
 /* The AddScriptToExecuteOnDocumentCreated completion handler is only ever
    AddRef'd and Invoked by WebView2 (never QueryInterface'd for its own IID),
@@ -457,6 +466,69 @@ static HRESULT STDMETHODCALLTYPE AddScript_Invoke(
 
 static void *addScriptVtbl[] = {
     Handler_QueryInterface, Handler_AddRef, Handler_Release, AddScript_Invoke
+};
+
+/* ── CapturePreview completion handler (page snapshot) ───────────────── */
+
+/* Unlike the per-instance handlers above, one of these is allocated for each
+   snapshot request and genuinely reference-counted: the picture may arrive
+   (or the request be dropped) after the instance that asked for it has been
+   destroyed, so it holds no pointer back to that instance. */
+typedef struct {
+    void     **lpVtbl;
+    LONG       ref;
+    IStream   *stream;      /* owned; receives the encoded PNG */
+    uintptr_t  snapshotID;
+} CaptureHandler;
+
+static HRESULT STDMETHODCALLTYPE Capture_QueryInterface(
+        CaptureHandler *this, const GUID *riid, void **ppv) {
+    if (IsEqualGUID(riid, &IID_IUnknown_local) ||
+        IsEqualGUID(riid, &IID_CaptureHandler)) {
+        *ppv = this;
+        InterlockedIncrement(&this->ref);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+
+static ULONG STDMETHODCALLTYPE Capture_AddRef(CaptureHandler *this) {
+    return InterlockedIncrement(&this->ref);
+}
+
+static ULONG STDMETHODCALLTYPE Capture_Release(CaptureHandler *this) {
+    LONG ref = InterlockedDecrement(&this->ref);
+    if (ref == 0) {
+        if (this->stream) IStream_Release(this->stream);
+        free(this);
+    }
+    return ref;
+}
+
+static HRESULT STDMETHODCALLTYPE Capture_Invoke(
+        CaptureHandler *this, HRESULT errorCode) {
+    uint8_t *data = NULL;
+    int size = 0;
+    HGLOBAL mem = NULL;
+    STATSTG stat;
+
+    if (SUCCEEDED(errorCode) &&
+        SUCCEEDED(IStream_Stat(this->stream, &stat, STATFLAG_NONAME)) &&
+        stat.cbSize.QuadPart > 0 && stat.cbSize.QuadPart <= INT_MAX &&
+        SUCCEEDED(GetHGlobalFromStream(this->stream, &mem)) && mem) {
+        data = (uint8_t *)GlobalLock(mem);
+        if (data) size = (int)stat.cbSize.QuadPart;
+    }
+
+    goSnapshotReady(this->snapshotID, data, size);
+
+    if (data) GlobalUnlock(mem);
+    return S_OK;
+}
+
+static void *captureVtbl[] = {
+    Capture_QueryInterface, Capture_AddRef, Capture_Release, Capture_Invoke
 };
 
 /* ── ControllerCompleted handler ─────────────────────────────────────── */
@@ -884,6 +956,32 @@ int WebView_IsLoading(WebViewInstance *inst) {
 
 const char *WebView_GetURL(WebViewInstance *inst) {
     return inst ? inst->urlBuf : "";
+}
+
+void WebView_Snapshot(WebViewInstance *inst, uintptr_t snapshotID) {
+    if (!inst || !inst->webView) return;
+
+    CaptureHandler *handler = calloc(1, sizeof *handler);
+    if (!handler) return;
+    handler->lpVtbl     = captureVtbl;
+    handler->ref        = 1;
+    handler->snapshotID = snapshotID;
+
+    /* A growable in-memory stream for WebView2 to write the PNG into. */
+    HRESULT hr = CreateStreamOnHGlobal(NULL, TRUE, &handler->stream);
+    if (SUCCEEDED(hr)) {
+        /* CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG = 0,
+                          IStream*, handler) */
+        hr = ((HRESULT (STDMETHODCALLTYPE *)(void *, int, IStream *, void *))(
+            VTBL(inst->webView)[WV_CAPTURE_PREVIEW]))(
+                inst->webView, 0, handler->stream, handler);
+    }
+    if (FAILED(hr)) {
+        /* No completion will follow, so report the failure ourselves. */
+        goSnapshotReady(snapshotID, NULL, 0);
+    }
+    /* Drop our reference; WebView2 holds its own until it has called back. */
+    Capture_Release(handler);
 }
 
 char *WebView_CopyTitle(WebViewInstance *inst) {

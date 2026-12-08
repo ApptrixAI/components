@@ -31,6 +31,12 @@ const char* WebView_GetURL(WebViewInstance *inst);
 void WebView_Focus(WebViewInstance *inst);
 void WebView_Unfocus(WebViewInstance *inst);
 
+/* Take a picture of the page as currently displayed.  The result is delivered
+   asynchronously, on the UI thread, to goSnapshotReady(snapshotID, data, size)
+   as an encoded PNG, or with NULL data on failure.  The callback may not be
+   made at all if inst is not usable. */
+void WebView_Snapshot(WebViewInstance *inst, uintptr_t snapshotID);
+
 /* Current page title, newly-allocated (NULL if none); the caller frees it.
    Updated whenever the goTitleChanged callback fires. */
 char *WebView_CopyTitle(WebViewInstance *inst);

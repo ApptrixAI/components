@@ -651,3 +651,9 @@ func (r *webViewRenderer) Refresh() {
 		r.view.img.Refresh()
 	}
 }
+
+// Freeze is a no-op on this platform; the page is already drawn by the canvas.
+func (w *webView) Freeze() {}
+
+// Thaw is a no-op on this platform.
+func (w *webView) Thaw() {}

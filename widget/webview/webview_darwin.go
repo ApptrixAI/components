@@ -29,6 +29,7 @@ type webView struct {
 	created bool
 	inst    *C.WebViewInstance
 	handle  cgo.Handle
+	freezeState
 
 	// cbMu guards the change-notification callbacks.
 	cbMu             sync.Mutex
@@ -55,6 +56,28 @@ func goWebProcessTerminated(h C.uintptr_t, reason *C.char) C.int {
 	msg := C.GoString(reason)
 	fyne.Do(func() { cb(msg) })
 	return 1
+}
+
+//export goSnapshotReady
+func goSnapshotReady(id C.uintptr_t, pixels *C.uint8_t, cw, ch C.int) {
+	w := claimSnapshot(uintptr(id))
+	if w == nil {
+		return
+	}
+
+	var img image.Image
+	if pixels != nil {
+		// The buffer is freed when this call returns, so copy it now.
+		width, height := int(cw), int(ch)
+		rgba := image.NewRGBA(image.Rect(0, 0, width, height))
+		copy(rgba.Pix, unsafe.Slice((*uint8)(unsafe.Pointer(pixels)), width*height*4))
+		img = rgba
+	}
+	w.showSnapshot(uintptr(id), img)
+}
+
+func (w *webView) requestSnapshot(id uintptr) {
+	C.WebView_Snapshot(w.inst, C.uintptr_t(id))
 }
 
 //export goTitleChanged
@@ -114,6 +137,7 @@ func newWebView(win fyne.Window) *webView {
 			w.setVisible(w.Visible())
 		})
 	})
+	w.initFreeze()
 	w.ExtendBaseWidget(w)
 	w.syncTheme()
 
@@ -164,7 +188,8 @@ func (w *webView) setVisible(visible bool) {
 		return
 	}
 	v := C.int(0)
-	if visible {
+	// While the still picture stands in, the native view stays hidden.
+	if visible && !w.covered {
 		v = 1
 	}
 	C.WebView_SetVisible(w.inst, v)
@@ -215,6 +240,8 @@ func (w *webView) Close() {
 		return
 	}
 	w.created = false
+	w.freezes = 0
+	w.dropSnapshot()
 	C.WebView_Destroy(w.inst)
 	w.inst = nil
 	if w.handle != 0 {
@@ -276,16 +303,6 @@ func (w *webView) SetOnFaviconChanged(fn func(icon image.Image)) {
 	w.onFaviconChanged = fn
 	w.cbMu.Unlock()
 }
-
-type webViewRenderer struct {
-	view *webView
-}
-
-func (r *webViewRenderer) Destroy()                     {}
-func (r *webViewRenderer) Layout(fyne.Size)             {}
-func (r *webViewRenderer) MinSize() fyne.Size           { return fyne.NewSize(100, 100) }
-func (r *webViewRenderer) Objects() []fyne.CanvasObject { return nil }
-func (r *webViewRenderer) Refresh()                     {}
 
 // TODO: fullscreen notifications are not yet wired on this platform.
 
